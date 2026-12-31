@@ -1214,10 +1214,6 @@ impl PipelineDictationEngine {
                         .transcription
                         .clone()
                         .unwrap_or_else(|| Arc::clone(&transcription));
-                    let partial_fallback = active
-                        .last_partial_transcript()
-                        .filter(|text| !text.trim().is_empty());
-                    let first_error_retryable = first_error.retryable;
                     let _ = cancel_transcription_once(&session, active).await;
                     asr_call_label = label;
                     asr_metadata = metadata;
