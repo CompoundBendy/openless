@@ -226,6 +226,11 @@ impl VolcengineStreamingASR {
         (st.final_frame_sent || st.final_result_received) && st.all_audio_written()
     }
 
+    pub fn last_partial_text(&self) -> Option<String> {
+        let st = self.state.lock();
+        (!st.last_partial_text.trim().is_empty()).then(|| st.last_partial_text.clone())
+    }
+
     pub fn set_partial_sink(&self, sink: Arc<dyn TextStreamSink>) {
         *self.partial_sink.lock() = Some(sink);
     }
@@ -290,12 +295,31 @@ impl VolcengineStreamingASR {
         let task_spawner = Arc::clone(&self.task_spawner);
         task_spawner.spawn(Box::pin(async move {
             let mut clock = PacedSendClock::new();
+            let mut ping_interval = tokio::time::interval(Duration::from_secs(10));
+            ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ping_interval.tick().await;
             loop {
                 let item = tokio::select! {
                     maybe_item = send_rx.recv() => match maybe_item {
                         Some(item) => item,
                         None => break,
                     },
+                    _ = ping_interval.tick() => {
+                        if let Err(ws_err) = send_ws_message_with_timeout(
+                            &writer_for_worker,
+                            Message::Ping(Vec::new().into()),
+                            frame_send_timeout,
+                            &mut cancel_rx,
+                        )
+                        .await
+                        {
+                            log::warn!(
+                                "[asr] Volcengine keepalive ping failed: {}",
+                                ws_err.into_message("websocket not open")
+                            );
+                        }
+                        continue;
+                    }
                     changed = cancel_rx.changed() => {
                         if changed.is_err() || *cancel_rx.borrow_and_update() {
                             break;
@@ -726,7 +750,9 @@ impl VolcengineStreamingASR {
             "enable_itn": true,
             "enable_punc": true,
             "show_utterances": true,
-            "enable_speaker_info": true,
+            "enable_speaker_info": false,
+            "end_window_size": 1500,
+            "force_to_speech_time": 1000,
         });
         if self.enable_ddc {
             request["enable_ddc"] = Value::Bool(true);
@@ -1512,6 +1538,9 @@ mod tests {
         let default_payload = default_asr.build_first_frame_payload("cid-1");
         assert!(default_payload["request"].get("enable_ddc").is_none());
         assert!(default_payload["request"].get("enable_nonstream").is_none());
+        assert_eq!(default_payload["request"]["enable_speaker_info"], json!(false));
+        assert_eq!(default_payload["request"]["end_window_size"], json!(1500));
+        assert_eq!(default_payload["request"]["force_to_speech_time"], json!(1000));
 
         let enabled_asr = VolcengineStreamingASR::new(creds, Vec::new())
             .with_enable_ddc(true)
@@ -2000,6 +2029,7 @@ mod tests {
             {
                 let mut st = asr.state.lock();
                 st.is_connected = true;
+                st.last_partial_text = "已识别前缀".into();
                 st.final_tx = Some(tx);
             }
             *asr.final_rx.lock() = Some(rx);
@@ -2019,6 +2049,7 @@ mod tests {
             assert_eq!(err.to_string(), format!("Volcengine ASR error {code}"));
             assert_eq!(err.is_retryable(), expected_retryable, "code={code}");
             assert_eq!(is_non_retryable(&err), !expected_retryable, "code={code}");
+            assert_eq!(asr.last_partial_text().as_deref(), Some("已识别前缀"));
         }
     }
 

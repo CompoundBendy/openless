@@ -1214,6 +1214,10 @@ impl PipelineDictationEngine {
                         .transcription
                         .clone()
                         .unwrap_or_else(|| Arc::clone(&transcription));
+                    let partial_fallback = active
+                        .last_partial_transcript()
+                        .filter(|text| !text.trim().is_empty());
+                    let first_error_retryable = first_error.retryable;
                     let _ = cancel_transcription_once(&session, active).await;
                     asr_call_label = label;
                     asr_metadata = metadata;
@@ -1306,6 +1310,10 @@ impl PipelineDictationEngine {
                         .transcription
                         .clone()
                         .unwrap_or_else(|| Arc::clone(&transcription));
+                    let partial_fallback = active
+                        .last_partial_transcript()
+                        .filter(|text| !text.trim().is_empty());
+                    let first_error_retryable = first_error.retryable;
                     let _ = cancel_transcription_once(&session, active).await;
                     // Local first, on any cloud error — an expired key or
                     // exhausted quota is as much a reason to go local as a dead
@@ -1374,101 +1382,145 @@ impl PipelineDictationEngine {
                                     Err(failure) => {
                                         let (error, label) = failure.into_parts();
                                         asr_call_label = label.or(asr_call_label);
-                                        demote_failed_archive(
-                                            archive.as_ref().filter(|_| {
-                                                !archive_retained
-                                                    || context.output_target
-                                                        == DictationOutputTarget::CloudNote
-                                            }),
-                                            context.output_target,
-                                            &mut has_audio_recording,
-                                        )
-                                        .await;
-                                        remove_session(&sessions, session_id, &session);
-                                        let mut failure = EngineFailure::new(
-                                            error,
-                                            EngineFailureStage::Transcribing,
-                                        );
-                                        failure.duration_ms = Some(captured_duration_ms);
-                                        failure.asr_ms =
-                                            Some(asr_started.elapsed().as_millis() as u64);
-                                        failure.has_audio_recording = has_audio_recording;
-                                        failure.asr_call_label = asr_call_label;
-                                        return Err(failure);
+                                        if let Some(partial) = partial_fallback
+                                            .filter(|_| !cancelled && first_error_retryable)
+                                        {
+                                            log::warn!(
+                                                "[dictation] ASR retry failed ({:?}); rescuing {} chars from partial transcript",
+                                                error.code,
+                                                partial.chars().count(),
+                                            );
+                                            asr_metadata =
+                                                crate::ports::TranscriptMetadata::default();
+                                            crate::ports::TranscriptOutput {
+                                                text: partial,
+                                                duration_ms: captured_duration_ms,
+                                            }
+                                        } else {
+                                            demote_failed_archive(
+                                                archive.as_ref().filter(|_| {
+                                                    !archive_retained
+                                                        || context.output_target
+                                                            == DictationOutputTarget::CloudNote
+                                                }),
+                                                context.output_target,
+                                                &mut has_audio_recording,
+                                            )
+                                            .await;
+                                            remove_session(&sessions, session_id, &session);
+                                            let mut failure = EngineFailure::new(
+                                                error,
+                                                EngineFailureStage::Transcribing,
+                                            );
+                                            failure.duration_ms = Some(captured_duration_ms);
+                                            failure.asr_ms =
+                                                Some(asr_started.elapsed().as_millis() as u64);
+                                            failure.has_audio_recording = has_audio_recording;
+                                            failure.asr_call_label = asr_call_label;
+                                            return Err(failure);
+                                        }
                                     }
                                 }
                             }
                             None => {
-                                demote_failed_archive(
-                                    archive.as_ref().filter(|_| {
-                                        !archive_retained
-                                            || context.output_target
-                                                == DictationOutputTarget::CloudNote
-                                    }),
-                                    context.output_target,
-                                    &mut has_audio_recording,
-                                )
-                                .await;
-                                remove_session(&sessions, session_id, &session);
-                                let error = if cancelled {
-                                    cancelled_error(
-                                        "dictation was cancelled while transcription was finishing",
-                                    )
+                                if let Some(partial) = partial_fallback
+                                    .filter(|_| !cancelled && first_error_retryable)
+                                {
+                                    log::warn!(
+                                        "[dictation] no retry archive available after retryable ASR failure ({:?}); rescuing {} chars from partial transcript",
+                                        first_error.code,
+                                        partial.chars().count(),
+                                    );
+                                    asr_metadata = crate::ports::TranscriptMetadata::default();
+                                    crate::ports::TranscriptOutput {
+                                        text: partial,
+                                        duration_ms: captured_duration_ms,
+                                    }
                                 } else {
-                                    first_error
-                                };
-                                let mut failure =
-                                    EngineFailure::new(error, EngineFailureStage::Transcribing);
-                                failure.duration_ms = Some(captured_duration_ms);
-                                failure.asr_ms = Some(asr_started.elapsed().as_millis() as u64);
-                                failure.has_audio_recording = has_audio_recording;
-                                failure.asr_call_label = asr_call_label;
-                                return Err(failure);
+                                    demote_failed_archive(
+                                        archive.as_ref().filter(|_| {
+                                            !archive_retained
+                                                || context.output_target
+                                                    == DictationOutputTarget::CloudNote
+                                        }),
+                                        context.output_target,
+                                        &mut has_audio_recording,
+                                    )
+                                    .await;
+                                    remove_session(&sessions, session_id, &session);
+                                    let error = if cancelled {
+                                        cancelled_error(
+                                            "dictation was cancelled while transcription was finishing",
+                                        )
+                                    } else {
+                                        first_error
+                                    };
+                                    let mut failure =
+                                        EngineFailure::new(error, EngineFailureStage::Transcribing);
+                                    failure.duration_ms = Some(captured_duration_ms);
+                                    failure.asr_ms =
+                                        Some(asr_started.elapsed().as_millis() as u64);
+                                    failure.has_audio_recording = has_audio_recording;
+                                    failure.asr_call_label = asr_call_label;
+                                    return Err(failure);
+                                }
                             }
                         }
                     }
                 }
             };
-            if long_recording
-                && !ran_chunked_from_archive
+            if !ran_chunked_from_archive
                 && transcript.text.trim().is_empty()
                 && !session.cancelled.load(Ordering::Acquire)
+                && (long_recording || captured_pcm_bytes >= 32_000)
             {
                 if let Some(prepared) = prepared {
                     if let Some((retry_archive, retry_bytes)) =
                         validate_retry_archive_bytes(archive.as_ref(), true, captured_pcm_bytes)
                             .await
                     {
-                        match retry_transcription_from_archive(
-                            prepared,
-                            Arc::clone(&session),
-                            session_id,
-                            Arc::clone(&progress),
-                            retry_archive,
-                            retry_bytes,
-                            &context.asr.provider_type,
-                            CLOUD_RETRY,
-                            replay_pacing,
-                        )
-                        .await
-                        {
-                            Ok((recovered, label, metadata)) => {
-                                transcript = recovered;
-                                asr_call_label = label.or(asr_call_label);
-                                asr_metadata = metadata;
-                                // The primary answered this time: an empty
-                                // backup no longer speaks for the transcript.
-                                backup_asr = None;
-                            }
-                            Err(failure) => {
-                                let (error, label) = failure.into_parts();
-                                remove_session(&sessions, session_id, &session);
-                                let mut failure =
-                                    EngineFailure::new(error, EngineFailureStage::Transcribing);
-                                failure.duration_ms = Some(captured_duration_ms);
-                                failure.has_audio_recording = has_audio_recording;
-                                failure.asr_call_label = label.or(asr_call_label);
-                                return Err(failure);
+                        let should_retry = long_recording
+                            || archive_has_speech_energy(&retry_archive, retry_bytes).await;
+                        if should_retry {
+                            match retry_transcription_from_archive(
+                                prepared,
+                                Arc::clone(&session),
+                                session_id,
+                                Arc::clone(&progress),
+                                retry_archive,
+                                retry_bytes,
+                                &context.asr.provider_type,
+                                CLOUD_RETRY,
+                                replay_pacing,
+                            )
+                            .await
+                            {
+                                Ok((recovered, label, metadata)) => {
+                                    transcript = recovered;
+                                    asr_call_label = label.or(asr_call_label);
+                                    asr_metadata = metadata;
+                                    // The primary answered this time: an empty
+                                    // backup no longer speaks for the transcript.
+                                    backup_asr = None;
+                                }
+                                Err(failure) if long_recording => {
+                                    let (error, label) = failure.into_parts();
+                                    remove_session(&sessions, session_id, &session);
+                                    let mut failure = EngineFailure::new(
+                                        error,
+                                        EngineFailureStage::Transcribing,
+                                    );
+                                    failure.duration_ms = Some(captured_duration_ms);
+                                    failure.has_audio_recording = has_audio_recording;
+                                    failure.asr_call_label = label.or(asr_call_label);
+                                    return Err(failure);
+                                }
+                                Err(failure) => {
+                                    log::warn!(
+                                        "[dictation] short non-silent empty-transcript replay failed ({:?}); keeping empty result",
+                                        failure.error().code
+                                    );
+                                }
                             }
                         }
                     }
@@ -2372,6 +2424,35 @@ async fn validate_retry_archive_bytes(
     let total_bytes = archive.pcm_byte_len().await.ok()?;
     (total_bytes > 0 && (!require_exact_length || total_bytes == captured_pcm_bytes))
         .then(|| (Arc::clone(archive), total_bytes))
+}
+
+async fn archive_has_speech_energy(archive: &Arc<dyn RecordingArchive>, total_bytes: u64) -> bool {
+    const MIN_BYTES: u64 = 32_000;
+    const WINDOW_BYTES: u64 = 64_000;
+    const PEAK_THRESHOLD: u16 = 1_200;
+    if total_bytes < MIN_BYTES {
+        return false;
+    }
+    let window = total_bytes.min(WINDOW_BYTES);
+    let mid = total_bytes.saturating_sub(window) / 2;
+    let tail = total_bytes.saturating_sub(window);
+    let offsets = [0u64, mid & !1, tail & !1];
+    for offset in offsets {
+        let len = usize::try_from(window.min(total_bytes.saturating_sub(offset))).unwrap_or(0) & !1;
+        if len < 2 {
+            continue;
+        }
+        let Ok(pcm) = archive.read_pcm_range(offset, len).await else {
+            continue;
+        };
+        if pcm
+            .chunks_exact(2)
+            .any(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() >= PEAK_THRESHOLD)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]

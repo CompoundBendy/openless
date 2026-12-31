@@ -899,6 +899,12 @@ pub trait TranscriptionSession: AudioConsumer {
         TranscriptMetadata::default()
     }
 
+    /// Latest non-final partial transcript observed during this session, used
+    /// only as a last-resort fallback after retries fail.
+    fn last_partial_transcript(&self) -> Option<String> {
+        None
+    }
+
     /// Drain provider notices discovered during finalization. This lets a
     /// native adapter report facts such as Foundry GPU-to-CPU fallback without
     /// publishing UI events or inventing host-only callback policy.

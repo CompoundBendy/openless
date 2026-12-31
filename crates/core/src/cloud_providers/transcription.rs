@@ -457,6 +457,13 @@ impl TranscriptionSession for CloudTranscriptionSession {
         })
     }
 
+    fn last_partial_transcript(&self) -> Option<String> {
+        match &self.kind {
+            CloudTranscriptionSessionKind::Volcengine(provider) => provider.last_partial_text(),
+            _ => None,
+        }
+    }
+
     fn cancel(&self) -> BoxFuture<'static, Result<(), BackendError>> {
         if let CloudTranscriptionSessionKind::Gemini(provider) = &self.kind {
             let provider = Arc::clone(provider);
