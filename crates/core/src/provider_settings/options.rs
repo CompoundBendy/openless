@@ -17,7 +17,7 @@ pub type Toggle = Setting<bool>;
 pub type Choice = Setting<&'static [&'static str]>;
 
 pub const DDC: Toggle = Setting::new(ASR, "enableDdc", false);
-pub const NONSTREAM: Toggle = Setting::new(ASR, "enableNonstream", false);
+pub const NONSTREAM: Toggle = Setting::new(ASR, "enableNonstream", true);
 pub const ITN: Toggle = Setting::new(ASR, "enableItn", true);
 pub const VERBOSE_JSON: Toggle = Setting::new(ASR, "verboseJson", false);
 pub const REASONING_FALLBACK: Toggle = Setting::new(OMNI, "reasoningFallback", true);

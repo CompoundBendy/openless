@@ -1928,6 +1928,29 @@ fn wav_archiver_write_failure_truncates_partial_frame_and_latches_error() {
     std::fs::remove_file(path).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn wav_archiver_completed_appends_are_readable_before_finalize() {
+    let path = archive_test_path("openless-archive-interrupted");
+    let mut archiver = WavArchiver::create(&path).unwrap();
+    let mut expected = Vec::new();
+    for (bytes, checkpoint) in [(640, 0), (159_360, 160_000), (320, 160_000)] {
+        let pcm = [1u8, 2].repeat(bytes / 2);
+        archiver.append(&pcm).unwrap();
+        expected.extend_from_slice(&pcm);
+        assert_eq!(archiver.last_checkpoint_bytes, checkpoint);
+        // Inspect the on-disk image while Drop/finalize has not yet run.
+        let mut file = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            openless_core::audio::canonical_archive_pcm_len(&mut file).unwrap(),
+            expected.len() as u64
+        );
+        assert_eq!(&std::fs::read(&path).unwrap()[44..], expected.as_slice());
+    }
+    drop(archiver);
+    std::fs::remove_file(path).unwrap();
+}
+
 #[test]
 fn wav_archiver_failure_finalizes_retained_prefix_without_clearing_error() {
     use std::io::{Seek, SeekFrom, Write};
@@ -1937,7 +1960,8 @@ fn wav_archiver_failure_finalizes_retained_prefix_without_clearing_error() {
         let mut archiver = WavArchiver::create(&path).unwrap();
         archiver.append(&pcm).unwrap();
         let before = std::fs::read(&path).unwrap();
-        assert_eq!(&before[40..44], &0u32.to_le_bytes());
+        let declared = if cfg!(windows) { pcm.len() as u32 } else { 0 };
+        assert_eq!(&before[40..44], &declared.to_le_bytes());
         archiver.file = Some(std::fs::File::open(&path).unwrap());
         let original_error = archiver.append(&[3, 4]).unwrap_err();
         let mut raw_file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
@@ -1968,7 +1992,7 @@ fn wav_archiver_header_repair_keeps_the_first_failure() {
     archiver.append(&[1, 2, 3, 4]).unwrap();
     archiver.file = Some(std::fs::File::open(&path).unwrap());
     let original_error = archiver.append(&[5, 6]).unwrap_err();
-    assert_eq!(archiver.checkpoint_header().unwrap_err(), original_error);
+    assert_eq!(archiver.checkpoint_header(true).unwrap_err(), original_error);
     archiver.file = Some(std::fs::OpenOptions::new().write(true).open(&path).unwrap());
     assert_eq!(archiver.finalize().unwrap_err(), original_error);
     drop(archiver);

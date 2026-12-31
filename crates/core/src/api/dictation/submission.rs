@@ -323,11 +323,12 @@ impl OpenLessBackend {
                         }
                         return Err(VoiceCaptureLifecycle::cancelled_error());
                     }
+                    let error_code = insertion_failure_code(&error);
                     let archive = self.persist_failed_dictation(
                         &context,
                         session_id,
                         FailedDictation {
-                            error_code: insertion_failure_code(&error),
+                            error_code,
                             raw_text: engine_result.raw_text.clone(),
                             final_text: engine_result.polished_text.clone(),
                             polish_source: engine_result.polish_source.clone(),
@@ -342,6 +343,11 @@ impl OpenLessBackend {
                             captured_references: Some(&references),
                             provider_failure: engine_result.provider_failure,
                         },
+                    );
+                    // Only log the stable failure category and archive outcome. Native
+                    // error messages can contain text from the user's editor.
+                    log::warn!(
+                        "[insert-diagnostics] session_id={session_id} phase=failed reason={error_code} archive={archive:?}"
                     );
                     if archive == persistence::ArchiveOutcome::Unconfirmed {
                         self.offer_unsaved_foreground_text(

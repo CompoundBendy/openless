@@ -761,7 +761,7 @@ impl VolcengineStreamingASR {
             request["enable_nonstream"] = Value::Bool(true);
         }
         if let Some(context) = hotword_context(&self.hotwords) {
-            request["context"] = Value::String(context);
+            request["corpus"] = json!({ "context": context });
         }
         json!({
             "user": { "uid": connect_id },
@@ -825,66 +825,8 @@ impl VolcengineStreamingASR {
         };
 
         let has_final = parsed.is_final();
-        let mut full_text = result
-            .get("text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        if let Some(utterances) = result.get("utterances").and_then(|v| v.as_array()) {
-            let mut speaker_durations: std::collections::HashMap<String, u64> =
-                std::collections::HashMap::new();
-            for u in utterances.iter() {
-                if let (Some(speaker), Some(start), Some(end)) = (
-                    u.get("speaker").and_then(|s| s.as_str()),
-                    u.get("start_time").and_then(|t| t.as_u64()),
-                    u.get("end_time").and_then(|t| t.as_u64()),
-                ) {
-                    let dur = end.saturating_sub(start);
-                    *speaker_durations.entry(speaker.to_string()).or_insert(0) += dur;
-                }
-            }
-
-            let primary_speaker: Option<String> = speaker_durations
-                .iter()
-                .max_by_key(|(_, &dur)| dur)
-                .map(|(s, _)| s.clone());
-
-            let pieces: Vec<&str> = if let Some(ref primary) = primary_speaker {
-                utterances
-                    .iter()
-                    .filter(|u| {
-                        u.get("speaker")
-                            .and_then(|s| s.as_str())
-                            .map(|s| s == primary.as_str())
-                            .unwrap_or(true)
-                    })
-                    .filter_map(|u| u.get("text").and_then(|t| t.as_str()))
-                    .collect()
-            } else {
-                utterances
-                    .iter()
-                    .filter_map(|u| u.get("text").and_then(|t| t.as_str()))
-                    .collect()
-            };
-
-            if !pieces.is_empty() {
-                full_text = pieces.join("");
-                if let Some(ref primary) = primary_speaker {
-                    let filtered_count = utterances.len().saturating_sub(pieces.len());
-                    if filtered_count > 0 {
-                        log::info!(
-                            "[asr] speaker filter: primary={}, kept={}, filtered={}",
-                            primary,
-                            pieces.len(),
-                            filtered_count
-                        );
-                    }
-                }
-            }
-        }
-
-        if !full_text.is_empty() {
+        let mut full_text = transcript_text(result);
+        if !full_text.trim().is_empty() {
             if !has_final {
                 self.state.lock().last_partial_text = full_text.clone();
             }
@@ -899,6 +841,10 @@ impl VolcengineStreamingASR {
         if has_final {
             let duration_ms = {
                 let mut st = self.state.lock();
+                // An empty end marker must not erase the last usable snapshot.
+                if full_text.trim().is_empty() {
+                    full_text.clone_from(&st.last_partial_text);
+                }
                 st.final_result_received = true;
                 st.is_connected = false;
                 st.send_tx = None;
@@ -1127,6 +1073,23 @@ fn hex_prefix(data: &[u8], n: usize) -> String {
         .join("")
 }
 
+// In full mode, text covers all audio. Utterances may contain only a subset
+// and their speaker labels are not reliable boundaries for dictation.
+fn transcript_text(result: &Value) -> String {
+    if let Some(text) = result.get("text").and_then(Value::as_str) {
+        if !text.trim().is_empty() {
+            return text.to_owned();
+        }
+    }
+    result
+        .get("utterances")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|u| u.get("text").and_then(Value::as_str))
+        .collect()
+}
+
 fn normalized_result(json: &Value) -> Option<&Value> {
     if let Some(obj) = json.get("result") {
         if obj.is_object() {
@@ -1223,6 +1186,66 @@ mod tests {
     }
 
     #[test]
+    fn full_transcript_wins_over_incomplete_utterances_and_speaker_labels() {
+        let asr = loopback_volcengine(String::new());
+        let sink = Arc::new(super::super::TranscriptCapture::default());
+        asr.set_partial_sink(sink.clone());
+        let text = "先打开 OpenLess Voice，再测试。";
+        let payload = json!({"result": [{
+            "text": text,
+            "utterances": [
+                {"text": "打开", "speaker": "1", "start_time": 0, "end_time": 100},
+                {"text": "Open Less", "speaker": "2", "start_time": 100, "end_time": 800}
+            ]
+        }]});
+        let bytes = frame::build(
+            MessageType::FullServerResponse,
+            Flags::None,
+            Serialization::Json,
+            &serde_json::to_vec(&payload).unwrap(),
+            None,
+        );
+        assert!(asr.handle_frame(&bytes));
+        assert_eq!(asr.last_partial_text().as_deref(), Some(text));
+        sink.assert_snapshots(&[text]);
+    }
+
+    #[test]
+    fn utterance_fallback_keeps_all_speakers_in_order_and_original_spaces() {
+        let mut result = json!({"utterances": [
+            {"text": "先打开 ", "speaker": "1", "start_time": 0, "end_time": 100},
+            {"text": "OpenLess", "speaker": "2", "start_time": 100, "end_time": 800},
+            {"text": " Voice。"}
+        ]});
+        assert_eq!(transcript_text(&result), "先打开 OpenLess Voice。");
+        result["text"] = json!("  ");
+        assert_eq!(transcript_text(&result), "先打开 OpenLess Voice。");
+    }
+
+    #[tokio::test]
+    async fn blank_partial_and_final_frames_preserve_last_snapshot() {
+        let asr = loopback_volcengine(String::new());
+        let (tx, rx) = oneshot::channel();
+        asr.state.lock().final_tx = Some(tx);
+        *asr.final_rx.lock() = Some(rx);
+        let sink = Arc::new(super::super::TranscriptCapture::default());
+        asr.set_partial_sink(sink.clone());
+        for text in ["打开 OpenLess", "   "] {
+            let bytes = frame::build(
+                MessageType::FullServerResponse,
+                Flags::None,
+                Serialization::Json,
+                &serde_json::to_vec(&json!({"result": {"text": text}})).unwrap(),
+                None,
+            );
+            assert!(asr.handle_frame(&bytes));
+        }
+        assert!(!asr.handle_frame(&volc_final_response("")));
+        assert_eq!(asr.await_final_result().await.unwrap().text, "打开 OpenLess");
+        sink.assert_snapshots(&["打开 OpenLess"]);
+    }
+
+    #[test]
     fn simulated_two_minute_stream_keeps_routing_after_definite_segments() {
         let asr = VolcengineStreamingASR::new(
             VolcengineCredentials {
@@ -1299,7 +1322,12 @@ mod tests {
         let count = ctx.matches("\"word\"").count();
         assert_eq!(count, HOTWORD_CAP);
         let (report, read) = crate::asr::hotword_trace::fixture("volcengine", entries.len());
-        report.volcengine(&json!({"request": {"context": ctx}}));
+        let mut asr = loopback_volcengine(String::new());
+        Arc::get_mut(&mut asr).unwrap().hotwords = entries;
+        let payload = asr.build_first_frame_payload("cid");
+        assert!(payload["request"].get("context").is_none());
+        assert_eq!(payload["request"]["corpus"]["context"], json!(ctx));
+        report.volcengine(&payload);
         assert!(read().is_empty());
         report.sent();
         let rows = read();
@@ -1536,6 +1564,7 @@ mod tests {
         };
         let default_asr = VolcengineStreamingASR::new(creds.clone(), Vec::new());
         let default_payload = default_asr.build_first_frame_payload("cid-1");
+        assert!(default_payload["request"].get("corpus").is_none());
         assert!(default_payload["request"].get("enable_ddc").is_none());
         assert!(default_payload["request"].get("enable_nonstream").is_none());
         assert_eq!(default_payload["request"]["enable_speaker_info"], json!(false));

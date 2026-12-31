@@ -3697,13 +3697,17 @@ impl WavArchiver {
         }
         self.data_bytes = self.data_bytes.saturating_add(pcm_bytes.len() as u64);
         const CHECKPOINT_INTERVAL_BYTES: u64 = 160_000;
-        if self.data_bytes.saturating_sub(self.last_checkpoint_bytes) >= CHECKPOINT_INTERVAL_BYTES {
-            self.checkpoint_header()?;
+        let unsynced = self.data_bytes.saturating_sub(self.last_checkpoint_bytes);
+        let sync = unsynced >= CHECKPOINT_INTERVAL_BYTES;
+        // Windows process termination skips Drop. Keep each completed append readable
+        // without forcing a disk flush for every audio frame or reviving old files.
+        if sync || (cfg!(windows) && !pcm_bytes.is_empty()) {
+            self.checkpoint_header(sync)?;
         }
         Ok(())
     }
 
-    fn checkpoint_header(&mut self) -> Result<(), String> {
+    fn checkpoint_header(&mut self, sync: bool) -> Result<(), String> {
         let Some(header) = checked_wav_header(self.data_bytes) else {
             let message = "wav archive exceeds 4 GiB RIFF limit".to_string();
             return Err(self.failed.get_or_insert(message).clone());
@@ -3717,12 +3721,16 @@ impl WavArchiver {
             file.seek(SeekFrom::Start(0))?;
             file.write_all(&header)?;
             file.seek(SeekFrom::Start(44 + self.data_bytes))?;
-            file.sync_data()?;
+            if sync {
+                file.sync_data()?;
+            }
             Ok(())
         })();
         match result {
             Ok(()) => {
-                self.last_checkpoint_bytes = self.data_bytes;
+                if sync {
+                    self.last_checkpoint_bytes = self.data_bytes;
+                }
                 Ok(())
             }
             Err(error) => {
@@ -3761,7 +3769,7 @@ impl WavArchiver {
                 }
             }
         }
-        let _ = self.checkpoint_header();
+        let _ = self.checkpoint_header(true);
         if let Some(file) = self.file.as_ref() {
             if let Err(error) = file.sync_all() {
                 self.failed

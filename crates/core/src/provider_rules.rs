@@ -1195,7 +1195,16 @@ pub fn advanced_asr_config_for(provider_id: &str, raw: Option<&str>) -> Advanced
     {
         return AdvancedAsrConfig::default();
     }
-    parse_advanced_asr_config(raw)
+    let mut config = parse_advanced_asr_config(raw);
+    // The optimized Volcengine streaming endpoint supports a second pass.
+    // Respect an explicit opt-out saved by the channel editor.
+    if provider_id == VOLCENGINE_ASR_PROVIDER_ID {
+        config.enable_nonstream = raw
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|value| value.get("enableNonstream").and_then(serde_json::Value::as_bool))
+            .unwrap_or(true);
+    }
+    config
 }
 
 const DEFAULT_BATCH_ASR_CHUNK_MS: u64 = 600_000;
@@ -1463,6 +1472,12 @@ mod tests {
         );
         assert!(volc.enable_ddc);
         assert!(volc.enable_nonstream);
+        assert!(advanced_asr_config_for(VOLCENGINE_ASR_PROVIDER_ID, None).enable_nonstream);
+        let opted_out = advanced_asr_config_for(
+            VOLCENGINE_ASR_PROVIDER_ID,
+            Some(r#"{"enableNonstream":false}"#),
+        );
+        assert!(!opted_out.enable_nonstream);
         assert_eq!(
             advanced_asr_config_for("whisper", Some(r#"{"verboseJson":true}"#)),
             AdvancedAsrConfig::default()

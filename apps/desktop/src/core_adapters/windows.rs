@@ -4011,46 +4011,63 @@ fn windows_whole_text_sendinput_or_paste(
         return rejected(check);
     }
 
-    let send_result = openless_windows::text_input::type_unicode_chunk_guarded(
-        text,
-        params.windows_sendinput_newline_mode,
-        || {
-            if explicitly_cancelled.load(Ordering::Acquire)
-                || crate::selection::selection_insertion_target_is_cancelled(active_target)
-            {
-                return Err(GuardedSendInputStopReason::Cancelled);
-            }
-            if !input_epoch_matches(
-                write_epoch,
-                openless_core::dictation_references::observed_input_epoch(),
-            ) {
-                return Err(GuardedSendInputStopReason::InputPreempted);
-            }
-            if !crate::selection::dictation_window_focus_is_current(active_target, false) {
-                return Err(GuardedSendInputStopReason::TargetChanged);
-            }
-            Ok(())
-        },
-        || {
-            if explicitly_cancelled.load(Ordering::Acquire)
-                || crate::selection::selection_insertion_target_is_cancelled(active_target)
-            {
-                return Err(GuardedSendInputStopReason::Cancelled);
-            }
-            if !input_epoch_matches(
-                write_epoch,
-                openless_core::dictation_references::observed_input_epoch(),
-            ) {
-                return Err(GuardedSendInputStopReason::InputPreempted);
-            }
-            match crate::selection::verify_dictation_target_ignoring_position(active_target, false)
-            {
-                DictationTargetCheck::Valid => Ok(()),
-                DictationTargetCheck::Cancelled => Err(GuardedSendInputStopReason::Cancelled),
-                _ => Err(GuardedSendInputStopReason::TargetChanged),
-            }
-        },
-    );
+    let send_once = || {
+        openless_windows::text_input::type_unicode_chunk_guarded(
+            text,
+            params.windows_sendinput_newline_mode,
+            || {
+                if explicitly_cancelled.load(Ordering::Acquire)
+                    || crate::selection::selection_insertion_target_is_cancelled(active_target)
+                {
+                    return Err(GuardedSendInputStopReason::Cancelled);
+                }
+                if !input_epoch_matches(
+                    write_epoch,
+                    openless_core::dictation_references::observed_input_epoch(),
+                ) {
+                    return Err(GuardedSendInputStopReason::InputPreempted);
+                }
+                if !crate::selection::dictation_window_focus_is_current(active_target, false) {
+                    return Err(GuardedSendInputStopReason::TargetChanged);
+                }
+                Ok(())
+            },
+            || {
+                if explicitly_cancelled.load(Ordering::Acquire)
+                    || crate::selection::selection_insertion_target_is_cancelled(active_target)
+                {
+                    return Err(GuardedSendInputStopReason::Cancelled);
+                }
+                if !input_epoch_matches(
+                    write_epoch,
+                    openless_core::dictation_references::observed_input_epoch(),
+                ) {
+                    return Err(GuardedSendInputStopReason::InputPreempted);
+                }
+                match crate::selection::verify_dictation_target_ignoring_position(active_target, false)
+                {
+                    DictationTargetCheck::Valid => Ok(()),
+                    DictationTargetCheck::Cancelled => Err(GuardedSendInputStopReason::Cancelled),
+                    _ => Err(GuardedSendInputStopReason::TargetChanged),
+                }
+            },
+        )
+    };
+    let mut send_result = send_once();
+    // Retry exactly once only when Windows accepted zero events. Keep the same
+    // target, cancellation and input-epoch protections as the original delivery.
+    if matches!(
+        &send_result,
+        openless_windows::text_input::GuardedSendInputResult::StoppedBeforeAnyInput(
+            GuardedSendInputStopReason::SendFailed
+        )
+    ) {
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        if let Err(check) = check_prewrite() {
+            return rejected(check);
+        }
+        send_result = send_once();
+    }
 
     interpret_sendinput_delivery(send_result, |reason| match reason {
         GuardedSendInputStopReason::Cancelled => Err(BackendError::new(

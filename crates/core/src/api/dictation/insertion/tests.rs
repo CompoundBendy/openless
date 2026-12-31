@@ -390,6 +390,72 @@ async fn non_streaming_feedback_waits_for_native_completion() {
 }
 
 #[tokio::test]
+async fn failed_final_insertion_archives_once_without_copy_or_replay() {
+    use crate::testing::{FixtureDictationEngine, FixtureInsertionAction, FixtureTextInserter};
+
+    crate::testing::logging::start();
+    let platform = BackendError::new(BackendErrorCode::Platform, "private editor detail");
+    for (error, reason) in [
+        (platform.clone(), "insertFailed"),
+        (platform.target_unavailable(), "insertTargetChanged"),
+        (
+            BackendError::new(BackendErrorCode::OutcomeUnknown, "private editor detail"),
+            "insertOutcomeUnknown",
+        ),
+    ] {
+        let data_dir = TestDataDir::new("failed-final-insertion");
+        let inserter = FixtureTextInserter::failing(error.clone());
+        let mut deps = BackendDependencies::unsupported();
+        deps.host_actions = Arc::new(FakeHost::default());
+        deps.task_spawner = Arc::new(TokioTaskSpawner);
+        deps.credential_store = llm_configured_credentials();
+        deps.text_inserter = Arc::new(inserter.clone());
+        deps.dictation_engine = Arc::new(FixtureDictationEngine::successful(
+            "private transcript",
+            "private final text",
+        ));
+        let backend = OpenLessBackend::new(
+            BackendConfig {
+                data_dir: data_dir.path().to_path_buf(),
+                ..BackendConfig::default()
+            },
+            deps,
+        )
+        .unwrap();
+        let mut prefs = backend.get_preferences();
+        prefs.streaming_insert = false;
+        prefs.windows_insertion_mode = crate::shared_types::WindowsInsertionMode::SendInput;
+        backend.set_preferences(prefs).unwrap();
+        backend.start().await.unwrap();
+        let id = backend.start_dictation().await.unwrap();
+        assert_eq!(backend.stop_dictation().await.unwrap_err().code, error.code);
+        let history = backend.list_history().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, id.to_string());
+        assert_eq!(history[0].error_code.as_deref(), Some(reason));
+        assert_eq!(history[0].raw_transcript, "private transcript");
+        assert_eq!(history[0].final_text, "private final text");
+        let mut actions = inserter.actions();
+        actions.retain(|action| !matches!(action, FixtureInsertionAction::Cancel(_)));
+        assert_eq!(
+            actions,
+            vec![
+                FixtureInsertionAction::Prepare(id),
+                FixtureInsertionAction::Insert {
+                    session_id: id,
+                    text: "private final text".into(),
+                },
+            ]
+        );
+        let logs =
+            crate::testing::logging::matching(&format!("[insert-diagnostics] session_id={id} "));
+        let expected = format!("phase=failed reason={reason} archive=Saved");
+        assert!(logs.iter().any(|line| line.contains(&expected)));
+        assert!(!logs.iter().any(|line| line.contains("private")));
+    }
+}
+
+#[tokio::test]
 async fn streaming_final_writes_only_the_missing_tail() {
     crate::testing::logging::start();
     use crate::testing::{FixtureDictationEngine, FixtureInsertionAction, FixtureTextInserter};

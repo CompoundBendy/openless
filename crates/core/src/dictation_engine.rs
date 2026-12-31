@@ -1200,6 +1200,11 @@ impl PipelineDictationEngine {
             // the primary failed, if any. Everything after recognition follows
             // the channel that actually answered, not the failed primary.
             let mut backup_asr: Option<crate::dictation_context::ProviderInvocation> = None;
+            // A recovered or failed attempt has already spent its retry budget.
+            let empty_primary = matches!(
+                &race,
+                AsrRace::Cloud { result: Ok((out, _, _)), .. } if out.text.trim().is_empty()
+            );
             let mut transcript = match race {
                 AsrRace::Local((transcript, label, metadata)) => {
                     log::info!(
@@ -1214,10 +1219,6 @@ impl PipelineDictationEngine {
                         .transcription
                         .clone()
                         .unwrap_or_else(|| Arc::clone(&transcription));
-                    let partial_fallback = active
-                        .last_partial_transcript()
-                        .filter(|text| !text.trim().is_empty());
-                    let first_error_retryable = first_error.retryable;
                     let _ = cancel_transcription_once(&session, active).await;
                     asr_call_label = label;
                     asr_metadata = metadata;
@@ -1472,7 +1473,10 @@ impl PipelineDictationEngine {
             if !ran_chunked_from_archive
                 && transcript.text.trim().is_empty()
                 && !session.cancelled.load(Ordering::Acquire)
-                && (long_recording || captured_pcm_bytes >= 32_000)
+                && (long_recording
+                    || (empty_primary
+                        && context.asr.provider_type == "volcengine"
+                        && captured_pcm_bytes >= 32_000))
             {
                 if let Some(prepared) = prepared {
                     if let Some((retry_archive, retry_bytes)) =
@@ -1490,7 +1494,7 @@ impl PipelineDictationEngine {
                                 retry_archive,
                                 retry_bytes,
                                 &context.asr.provider_type,
-                                CLOUD_RETRY,
+                                if long_recording { CLOUD_RETRY } else { ReplayPlan::EmptyOnce },
                                 replay_pacing,
                             )
                             .await
@@ -2161,6 +2165,7 @@ fn remove_session(
 enum ReplayPlan {
     ChunkedInitial,
     Retry,
+    EmptyOnce,
     Backup,
 }
 
@@ -2739,7 +2744,7 @@ async fn retry_transcription_segment(
     let mut last_label = None;
     let attempts = match plan {
         ReplayPlan::ChunkedInitial | ReplayPlan::Retry => 2,
-        ReplayPlan::Backup => 1,
+        ReplayPlan::Backup | ReplayPlan::EmptyOnce => 1,
     };
     for attempt in 1..=attempts {
         if session.cancelled.load(Ordering::Acquire) {
@@ -4033,6 +4038,23 @@ mod tests {
         fn read_pcm(&self) -> BoxFuture<'static, Result<Vec<u8>, BackendError>> {
             let pcm = self.pcm.clone();
             Box::pin(async move { Ok(pcm) })
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_retry_requires_sufficient_audio_and_a_complete_archive() {
+        for (size, peak, eligible) in [(31_998, 4000, false), (32_000, 33, false),
+                                       (32_000, 1200, true), (128_000, -3000, true)] {
+            let mut pcm = vec![0u8; size];
+            pcm[size - 2..].copy_from_slice(&(peak as i16).to_le_bytes());
+            let archive: Arc<dyn RecordingArchive> = Arc::new(FixtureArchive {
+                available: AtomicBool::new(true),
+                discards: Arc::new(AtomicUsize::new(0)),
+                pcm,
+            });
+            assert_eq!(archive_has_speech_energy(&archive, size as u64).await, eligible);
+            assert!(validate_retry_archive_bytes(Some(&archive), true, size as u64 + 2)
+                .await.is_none());
         }
     }
 

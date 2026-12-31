@@ -143,13 +143,13 @@ impl Reporter {
     }
 
     pub(crate) fn volcengine(&self, payload: &serde_json::Value) {
-        if let Some(context) = payload["request"]["context"]
+        if let Some(context) = payload["request"]["corpus"]["context"]
             .as_str()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
         {
             if let Some(words) = context["hotwords"].as_array() {
                 self.field(
-                    "request.context.hotwords",
+                    "request.corpus.context.hotwords",
                     words.iter().filter_map(|w| w["word"].as_str()),
                 );
             }
