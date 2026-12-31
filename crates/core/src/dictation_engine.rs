@@ -2451,8 +2451,10 @@ async fn archive_has_speech_energy(archive: &Arc<dyn RecordingArchive>, total_by
             continue;
         };
         if pcm
-            .chunks_exact(2)
-            .any(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() >= PEAK_THRESHOLD)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|&sample| i16::from_le_bytes(sample).unsigned_abs() >= PEAK_THRESHOLD)
         {
             return true;
         }
