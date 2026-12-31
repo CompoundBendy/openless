@@ -1297,7 +1297,8 @@ impl PipelineDictationEngine {
                     {
                         validate_retry_archive_bytes(
                             archive.as_ref(),
-                            use_backups || long_recording || chunks_on_retry,
+                            use_backups || long_recording || chunks_on_retry
+                                || context.asr.provider_type == "volcengine",
                             captured_pcm_bytes,
                         )
                         .await
@@ -1311,10 +1312,10 @@ impl PipelineDictationEngine {
                         .transcription
                         .clone()
                         .unwrap_or_else(|| Arc::clone(&transcription));
-                    let partial_fallback = active
-                        .last_partial_transcript()
-                        .filter(|text| !text.trim().is_empty());
-                    let first_error_retryable = first_error.retryable;
+                    // A stream prefix is recoverable history, never a completed dictation.
+                    let partial_for_history = active.last_partial_transcript().filter(|text| {
+                        !cancelled && first_error.retryable && !text.trim().is_empty()
+                    });
                     let _ = cancel_transcription_once(&session, active).await;
                     // Local first, on any cloud error — an expired key or
                     // exhausted quota is as much a reason to go local as a dead
@@ -1383,88 +1384,63 @@ impl PipelineDictationEngine {
                                     Err(failure) => {
                                         let (error, label) = failure.into_parts();
                                         asr_call_label = label.or(asr_call_label);
-                                        if let Some(partial) = partial_fallback
-                                            .filter(|_| !cancelled && first_error_retryable)
-                                        {
-                                            log::warn!(
-                                                "[dictation] ASR retry failed ({:?}); rescuing {} chars from partial transcript",
-                                                error.code,
-                                                partial.chars().count(),
-                                            );
-                                            asr_metadata =
-                                                crate::ports::TranscriptMetadata::default();
-                                            crate::ports::TranscriptOutput {
-                                                text: partial,
-                                                duration_ms: captured_duration_ms,
-                                            }
-                                        } else {
-                                            demote_failed_archive(
-                                                archive.as_ref().filter(|_| {
-                                                    !archive_retained
-                                                        || context.output_target
-                                                            == DictationOutputTarget::CloudNote
-                                                }),
-                                                context.output_target,
-                                                &mut has_audio_recording,
-                                            )
-                                            .await;
-                                            remove_session(&sessions, session_id, &session);
-                                            let mut failure = EngineFailure::new(
-                                                error,
-                                                EngineFailureStage::Transcribing,
-                                            );
-                                            failure.duration_ms = Some(captured_duration_ms);
-                                            failure.asr_ms =
-                                                Some(asr_started.elapsed().as_millis() as u64);
-                                            failure.has_audio_recording = has_audio_recording;
-                                            failure.asr_call_label = asr_call_label;
-                                            return Err(failure);
+                                        demote_failed_archive(
+                                            archive.as_ref().filter(|_| {
+                                                !archive_retained
+                                                    || context.output_target
+                                                        == DictationOutputTarget::CloudNote
+                                            }),
+                                            context.output_target,
+                                            &mut has_audio_recording,
+                                        )
+                                        .await;
+                                        remove_session(&sessions, session_id, &session);
+                                        let mut failure = EngineFailure::new(
+                                            error,
+                                            EngineFailureStage::Transcribing,
+                                        );
+                                        failure.duration_ms = Some(captured_duration_ms);
+                                        failure.asr_ms =
+                                            Some(asr_started.elapsed().as_millis() as u64);
+                                        failure.has_audio_recording = has_audio_recording;
+                                        failure.asr_call_label = asr_call_label;
+                                        if !session.cancelled.load(Ordering::Acquire) {
+                                            failure.raw_text = partial_for_history;
                                         }
+                                        return Err(failure);
                                     }
                                 }
                             }
                             None => {
-                                if let Some(partial) = partial_fallback
-                                    .filter(|_| !cancelled && first_error_retryable)
-                                {
-                                    log::warn!(
-                                        "[dictation] no retry archive available after retryable ASR failure ({:?}); rescuing {} chars from partial transcript",
-                                        first_error.code,
-                                        partial.chars().count(),
-                                    );
-                                    asr_metadata = crate::ports::TranscriptMetadata::default();
-                                    crate::ports::TranscriptOutput {
-                                        text: partial,
-                                        duration_ms: captured_duration_ms,
-                                    }
-                                } else {
-                                    demote_failed_archive(
-                                        archive.as_ref().filter(|_| {
-                                            !archive_retained
-                                                || context.output_target
-                                                    == DictationOutputTarget::CloudNote
-                                        }),
-                                        context.output_target,
-                                        &mut has_audio_recording,
+                                demote_failed_archive(
+                                    archive.as_ref().filter(|_| {
+                                        !archive_retained
+                                            || context.output_target
+                                                == DictationOutputTarget::CloudNote
+                                    }),
+                                    context.output_target,
+                                    &mut has_audio_recording,
+                                )
+                                .await;
+                                remove_session(&sessions, session_id, &session);
+                                let error = if cancelled {
+                                    cancelled_error(
+                                        "dictation was cancelled while transcription was finishing",
                                     )
-                                    .await;
-                                    remove_session(&sessions, session_id, &session);
-                                    let error = if cancelled {
-                                        cancelled_error(
-                                            "dictation was cancelled while transcription was finishing",
-                                        )
-                                    } else {
-                                        first_error
-                                    };
-                                    let mut failure =
-                                        EngineFailure::new(error, EngineFailureStage::Transcribing);
-                                    failure.duration_ms = Some(captured_duration_ms);
-                                    failure.asr_ms =
-                                        Some(asr_started.elapsed().as_millis() as u64);
-                                    failure.has_audio_recording = has_audio_recording;
-                                    failure.asr_call_label = asr_call_label;
-                                    return Err(failure);
+                                } else {
+                                    first_error
+                                };
+                                let mut failure =
+                                    EngineFailure::new(error, EngineFailureStage::Transcribing);
+                                failure.duration_ms = Some(captured_duration_ms);
+                                failure.asr_ms =
+                                    Some(asr_started.elapsed().as_millis() as u64);
+                                failure.has_audio_recording = has_audio_recording;
+                                failure.asr_call_label = asr_call_label;
+                                if !session.cancelled.load(Ordering::Acquire) {
+                                    failure.raw_text = partial_for_history;
                                 }
+                                return Err(failure);
                             }
                         }
                     }
@@ -2905,6 +2881,22 @@ async fn retry_transcription_segment(
             }
         }
         match transcription_result {
+            // Do not silently join a voiced but missing section to its neighbors.
+            // Reuse the segment's bounded retry budget. Leave silence alone.
+            Ok(output) if provider_type == "volcengine"
+                && output.text.trim().is_empty()
+                && matches!(plan, ReplayPlan::ChunkedInitial | ReplayPlan::Retry)
+                && pcm.len() >= 32_000
+                && pcm.as_chunks::<2>().0.iter()
+                    .filter(|&&sample| i16::from_le_bytes(sample).unsigned_abs() >= 1_200)
+                    .nth(31).is_some() =>
+            {
+                session.transcription_finished.store(true, Ordering::Release);
+                if attempt == attempts {
+                    return Err(AsrReplayFailure::new(BackendError::empty_transcript(), last_label));
+                }
+                log::warn!("[dictation] empty result on audible segment; retrying this segment only");
+            }
             Ok(output) => {
                 session
                     .transcription_finished
@@ -3565,6 +3557,10 @@ impl TranscriptionSession for BufferedTranscriptionSession {
             .map_or_else(crate::ports::TranscriptMetadata::default, |session| {
                 session.transcript_metadata()
             })
+    }
+
+    fn last_partial_transcript(&self) -> Option<String> {
+        self.downstream().and_then(|session| session.last_partial_transcript())
     }
 
     fn take_progress_notifications(&self) -> Vec<crate::types::NotificationPayload> {
@@ -4279,6 +4275,13 @@ mod tests {
     }
 
     impl TranscriptionSession for RetryTranscriptionSession {
+        fn last_partial_transcript(&self) -> Option<String> {
+            match &self.output {
+                Err(e) if e.message == "lost tail" => Some("prefix".into()),
+                _ => None,
+            }
+        }
+
         fn finish(&self) -> BoxFuture<'static, Result<TranscriptOutput, BackendError>> {
             let output = self.output.clone();
             Box::pin(async move { output })
@@ -7027,6 +7030,59 @@ mod tests {
 
         assert_eq!(result.raw_text, "云端识别");
         assert_eq!(started.lock().unwrap().as_slice(), &[CLOUD, LOCAL]);
+    }
+
+    #[tokio::test]
+    async fn incomplete_stream_retains_prefix_only_in_failed_history() {
+        for available in [false, true] {
+            let interrupted = Err(BackendError::new(BackendErrorCode::Provider, "lost tail").retryable(true));
+            let (engine, progress, starts) = retry_test_engine(vec![interrupted; 3], available);
+            let id = SessionId::new();
+            let mut context = raw_dictation_context();
+            Arc::make_mut(&mut context).asr.provider_type = "volcengine".into();
+            engine.start(id, context, progress.clone()).await.unwrap();
+            let failure = engine.finish(id, progress).await.unwrap_err();
+            assert_eq!(failure.raw_text.as_deref(), Some("prefix"));
+            assert_eq!(starts.load(Ordering::Acquire), if available { 3 } else { 1 });
+        }
+    }
+
+    #[tokio::test]
+    async fn voiced_empty_tail_replays_only_the_missing_segment_with_a_fixed_budget() {
+        let output = |text: &str| Ok(TranscriptOutput { text: text.into(), duration_ms: 60_000 });
+        for (tail_sample, replacement, expected_calls) in [(2i16, "", 2), (2_000, "tail", 3), (2_000, "", 3)] {
+            let starts = Arc::new(AtomicUsize::new(0));
+            let engine = Arc::new(RetryTranscriber {
+                outputs: Arc::new(Mutex::new(VecDeque::from([output("head"), output(""), output(replacement)]))),
+                starts: starts.clone(),
+                pcm: Arc::new(Mutex::new(Vec::new())),
+            });
+            let id = SessionId::new();
+            let context = raw_dictation_context();
+            let prepared = engine.prepare(id, context.clone()).await.unwrap();
+            let size = crate::long_recording::RECOVERY_CHUNK_BYTES;
+            let mut pcm = vec![1; size];
+            pcm.extend(tail_sample.to_le_bytes().repeat(size / 2));
+            let archive = Arc::new(FixtureArchive {
+                available: AtomicBool::new(true),
+                discards: Arc::new(AtomicUsize::new(0)),
+                pcm,
+            });
+            let result = retry_transcription_from_archive(
+                prepared, Arc::new(PipelineSession::new(context)), id,
+                Arc::new(RecordingProgress::default()), archive, (size * 2) as u64,
+                "volcengine", ReplayPlan::ChunkedInitial, false,
+            ).await;
+            assert_eq!(starts.load(Ordering::Acquire), expected_calls);
+            if tail_sample == 2 {
+                assert_eq!(result.unwrap().0.text, "head");
+            } else if replacement.is_empty() {
+                assert!(result.unwrap_err().error().is_empty_transcript());
+            } else {
+                assert_eq!(result.unwrap().0.text, "head
+tail");
+            }
+        }
     }
 
     #[tokio::test]
