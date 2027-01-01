@@ -368,6 +368,142 @@ pub(crate) fn selection_insertion_target_is_captured(target: &SelectionInsertion
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusRead {
+    Matched,
+    Missing,
+    Changed,
+}
+
+fn compare_focus<T: PartialEq>(expected: &T, observed: Option<T>) -> FocusRead {
+    match observed {
+        Some(value) if &value == expected => FocusRead::Matched,
+        Some(_) => FocusRead::Changed,
+        None => FocusRead::Missing,
+    }
+}
+
+// A transient UIA failure can be queried again. Never substitute a new target
+// or re-send text. A changed value is a definitive rejection on either probe.
+fn probe_before_write(
+    mut probe: impl FnMut() -> (target_position::DictationTargetCheck, bool),
+    epoch: impl Fn() -> Option<u64>,
+    still_bound: impl Fn() -> bool,
+    wait: impl FnOnce(),
+) -> target_position::DictationTargetCheck {
+    use target_position::DictationTargetCheck as Check;
+    let start = epoch();
+    let (check, missing) = probe();
+    if check.is_valid() && start != epoch() {
+        log::warn!(target: "focus.input", "input changed during target check");
+        return Check::TargetChanged;
+    }
+    if !missing || !matches!(check, Check::TargetChanged | Check::PositionChanged)
+        || start.is_none() || start != epoch() || !still_bound()
+    {
+        return check;
+    }
+    wait();
+    if start != epoch() || !still_bound() {
+        log::warn!(target: "focus.interrupted", "input or focus changed before recheck");
+        return Check::TargetChanged;
+    }
+    let (second, _) = probe();
+    if !second.is_valid() {
+        return second;
+    }
+    if start != epoch() || !still_bound() {
+        log::warn!(target: "focus.interrupted", "input or focus changed during recheck");
+        return Check::TargetChanged;
+    }
+    log::warn!(target: "focus.recovered", "original field verified on recheck");
+    Check::Valid
+}
+
+// This check is reserved for the pre-dispatch path. Composition and partial
+// writes have their own cursor tracking and must not be replayed.
+pub(crate) fn verify_before_first_write(
+    target: &SelectionInsertionTarget,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> target_position::DictationTargetCheck {
+    let cancelled_now = || cancelled.load(std::sync::atomic::Ordering::Acquire)
+        || selection_insertion_target_is_cancelled(target);
+    let same_window = || target.windows.is_some_and(|captured| {
+        capture_windows_selection_target() == Some(captured)
+    });
+    let bound = || !cancelled_now() && same_window()
+        && target.dictation_control.as_ref().is_some_and(|id| !id.is_empty());
+    let check = probe_before_write(
+        || {
+            let missing = std::cell::Cell::new(false);
+            let check = target_position::verify_captured_target(
+                cancelled_now,
+                target.is_unwritable(),
+                target.windows.is_some(),
+                || {
+                    let valid = same_window();
+                    if !valid {
+                        log::warn!(target: "focus.window", "foreground or focus window changed");
+                    }
+                    valid
+                },
+                || target.dictation_control.as_ref().is_none_or(|captured| {
+                    if captured.is_empty() {
+                        return false;
+                    }
+                    match compare_focus(captured, crate::host_document::focused_input_identity()) {
+                        FocusRead::Matched => true,
+                        FocusRead::Changed => {
+                            log::warn!(target: "focus.control", "control changed");
+                            false
+                        }
+                        FocusRead::Missing => {
+                            log::warn!(target: "focus.control_missing", "control unreadable");
+                            missing.set(true);
+                            false
+                        }
+                    }
+                }),
+                || target.dictation_position.is_none_or(|captured| {
+                    match compare_focus(&captured, crate::host_document::focused_input_position()) {
+                        FocusRead::Matched => true,
+                        FocusRead::Changed => {
+                            log::warn!(target: "focus.caret", "caret or selection changed");
+                            false
+                        }
+                        FocusRead::Missing => {
+                            log::warn!(target: "focus.caret_missing", "caret unreadable");
+                            missing.set(true);
+                            false
+                        }
+                    }
+                }),
+                || {
+                    let (password, read_only) = crate::host_document::focused_is_password_or_readonly();
+                    password || read_only
+                },
+            );
+            (check, missing.get())
+        },
+        openless_core::dictation_references::observed_input_epoch,
+        bound,
+        || std::thread::sleep(Duration::from_millis(35)),
+    );
+    if cancelled_now() {
+        return target_position::DictationTargetCheck::Cancelled;
+    }
+    match check {
+        target_position::DictationTargetCheck::Unwritable => {
+            log::warn!(target: "focus.protected", "field not writable");
+        }
+        target_position::DictationTargetCheck::Unavailable => {
+            log::warn!(target: "focus.capture", "initial target unavailable");
+        }
+        _ => {}
+    }
+    check
+}
+
 fn verify_dictation_target_internal(
     target: &SelectionInsertionTarget,
     explicitly_cancelled: bool,
@@ -928,6 +1064,72 @@ mod tests {
             SelectionInsertionTargetValidation::SelectionChanged.error_code(),
             Some("selectionPolishSelectionChanged")
         );
+    }
+
+
+    #[test]
+    fn prewrite_classifies_absent_and_changed_values_separately() {
+        assert_eq!(compare_focus(&vec![1, 2], None), FocusRead::Missing);
+        assert_eq!(compare_focus(&vec![1, 2], Some(vec![1, 3])), FocusRead::Changed);
+        assert_eq!(compare_focus(&(10, 0), Some((9, 1))), FocusRead::Changed);
+        assert_eq!(compare_focus(&(10, 0), Some((10, 0))), FocusRead::Matched);
+    }
+
+    #[test]
+    fn prewrite_recovers_only_a_missing_read_with_unchanged_input() {
+        use target_position::DictationTargetCheck as Check;
+        for failure in [Check::TargetChanged, Check::PositionChanged] {
+            for second in [Check::Valid, failure, Check::Unwritable, Check::Cancelled] {
+                let mut probes = [(failure, true), (second, false)].into_iter();
+                let result = probe_before_write(
+                    || probes.next().unwrap(), || Some(8), || true, || {},
+                );
+                assert_eq!(result, second);
+                assert!(probes.next().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn prewrite_never_retargets_or_retries_a_known_change() {
+        use target_position::DictationTargetCheck as Check;
+        for check in [Check::TargetChanged, Check::PositionChanged, Check::Unavailable,
+                      Check::Unwritable, Check::Cancelled, Check::Valid] {
+            assert_eq!(probe_before_write(
+                || (check, false), || Some(8), || true, || panic!("not a missing read"),
+            ), check);
+        }
+        for (epoch, bound) in [(None, true), (Some(8), false)] {
+            assert_eq!(probe_before_write(
+                || (Check::PositionChanged, true), || epoch, || bound,
+                || panic!("no live monitor or original field"),
+            ), Check::PositionChanged);
+        }
+    }
+
+    #[test]
+    fn prewrite_rejects_input_or_focus_loss_during_retry() {
+        use std::cell::Cell;
+        use target_position::DictationTargetCheck as Check;
+        for (active, epoch) in [(false, Some(8)), (true, Some(9)), (true, None)] {
+            for late in [false, true] {
+                let focus = Cell::new(true);
+                let observed = Cell::new(Some(8));
+                let interrupt = || { focus.set(active); observed.set(epoch); };
+                let mut count = 0;
+                let check = probe_before_write(
+                    || {
+                        count += 1;
+                        if count == 1 { return (Check::TargetChanged, true); }
+                        interrupt();
+                        (Check::Valid, false)
+                    },
+                    || observed.get(), || focus.get(), || if !late { interrupt() },
+                );
+                assert_eq!(check, Check::TargetChanged);
+                assert_eq!(count, if late { 2 } else { 1 });
+            }
+        }
     }
 
     fn windows_target(seed: usize) -> WindowsSelectionTarget {

@@ -3802,10 +3802,7 @@ fn resolve_delivery_target_blocking(
             explicitly_cancelled,
         );
     }
-    let check = crate::selection::verify_dictation_target(
-        captured_target,
-        explicitly_cancelled.load(Ordering::Acquire),
-    );
+    let check = crate::selection::verify_before_first_write(captured_target, explicitly_cancelled);
     if check.is_valid() {
         Ok(captured_target.clone())
     } else {
@@ -3974,12 +3971,10 @@ fn windows_whole_text_sendinput_or_paste(
             write_epoch,
             openless_core::dictation_references::observed_input_epoch(),
         ) {
+            log::warn!(target: "focus.input", "input changed before dispatch");
             return Err(DictationTargetCheck::TargetChanged);
         }
-        let check = crate::selection::verify_dictation_target(
-            active_target,
-            explicitly_cancelled.load(Ordering::Acquire),
-        );
+        let check = crate::selection::verify_before_first_write(active_target, explicitly_cancelled);
         if check.is_valid() {
             Ok(())
         } else {
@@ -4074,7 +4069,12 @@ fn windows_whole_text_sendinput_or_paste(
             BackendErrorCode::Cancelled,
             "dictation was cancelled before SendInput delivery",
         )),
-        GuardedSendInputStopReason::TargetChanged | GuardedSendInputStopReason::InputPreempted => {
+        GuardedSendInputStopReason::TargetChanged => {
+            log::warn!(target: "focus.window", "focus lost before first key");
+            rejected(DictationTargetCheck::TargetChanged)
+        }
+        GuardedSendInputStopReason::InputPreempted => {
+            log::warn!(target: "focus.input", "input changed before first key");
             rejected(DictationTargetCheck::TargetChanged)
         }
         GuardedSendInputStopReason::SendFailed => {

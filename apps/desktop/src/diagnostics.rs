@@ -25,7 +25,14 @@ impl Log for Diagnostics {
                 "{} {} {} {}",
                 openless_core::timestamps::now_utc_text(),
                 r.level(),
-                r.module_path().unwrap_or("native"),
+                // Only fixed categories, never a message, field ID or transcript.
+                match r.target() {
+                    code @ ("focus.input" | "focus.interrupted" | "focus.recovered"
+                        | "focus.window" | "focus.control" | "focus.control_missing"
+                        | "focus.caret" | "focus.caret_missing" | "focus.protected"
+                        | "focus.capture") => code,
+                    _ => r.module_path().unwrap_or("native"),
+                },
                 r.line().unwrap_or_default()
             ));
         }
