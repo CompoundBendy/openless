@@ -326,7 +326,7 @@ impl TranscriptionSession for CloudTranscriptionSession {
                         },
                         sender_result,
                         || provider.cancel(),
-                        provider.await_final_result(),
+                        provider.await_dictation_result(),
                         map_volcengine_asr_error,
                     )
                     .await?

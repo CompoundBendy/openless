@@ -1292,7 +1292,8 @@ impl PipelineDictationEngine {
                     {
                         validate_retry_archive_bytes(
                             archive.as_ref(),
-                            use_backups || long_recording || chunks_on_retry,
+                            use_backups || long_recording || chunks_on_retry
+                                || context.asr.provider_type == "volcengine",
                             captured_pcm_bytes,
                         )
                         .await

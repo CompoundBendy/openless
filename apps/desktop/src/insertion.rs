@@ -146,7 +146,7 @@ impl DictationClipboard {
         let is_allowed = || !cancelled() && !crate::selection::secure_input_focused();
         let copied = self
             .owner
-            .copy(text, CopyMode::Recovery(self.original), || is_allowed())
+            .copy(text, CopyMode::Recovery(self.original), is_allowed)
             .map_err(|error| BackendError::new(BackendErrorCode::Platform, error));
         match copied {
             Ok(Some(_)) => Ok(()),
@@ -168,7 +168,9 @@ impl DictationClipboard {
                     if let Ok((ClipboardSnapshot::NonText, rev)) = owned_clipboard::snapshot() {
                         if self.original == Some(rev)
                             && matches!(
-                                self.owner.copy(text, CopyMode::Explicit, || is_allowed()),
+                                // Recheck under the OS clipboard lock. A copy can
+                                // race the snapshot above, including during UIA reads.
+                                self.owner.copy(text, CopyMode::IfCurrent(Some(rev)), is_allowed),
                                 Ok(Some(_))
                             )
                         {

@@ -1970,6 +1970,23 @@ fn empty_dictation_cannot_create_a_copied_card() {
 }
 
 #[test]
+fn revision_bound_copy_refuses_an_intervening_user_copy_at_commit() {
+    use clipboard_delivery::CopyMode;
+    let board = Arc::new(Mutex::new(Board::default()));
+    external_copy(&board, "original");
+    let mut clipboard = Clipboard::new(&board);
+    let captured = CopyMode::IfCurrent(clipboard.sequence());
+    let result = clipboard_delivery::copy(&mut clipboard, "speech", captured, || {
+        external_copy(&board, "new");
+        true
+    }).unwrap();
+    assert_eq!(result, None);
+    assert_eq!(board.lock().unwrap().text.as_deref(), Some("new"));
+    let fresh = CopyMode::IfCurrent(clipboard.sequence());
+    assert!(clipboard_delivery::copy(&mut clipboard, "speech", fresh, || true).unwrap().is_some());
+}
+
+#[test]
 fn recovery_copy_never_replaces_protected_or_changed_data() {
     use clipboard_delivery::CopyMode;
     for (before, protected) in [(RichState::Empty, false), (RichState::NonText, true)] {

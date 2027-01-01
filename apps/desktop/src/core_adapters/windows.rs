@@ -3951,14 +3951,23 @@ fn windows_whole_text_sendinput(
         }
     }
 
+    // The live target was captured AFTER recognition. Never compare it with
+    // the recording-start field. Once dispatch begins, don't split a sentence
+    // across windows or keep typing through a user's click or keypress.
+    let dispatch_epoch = openless_core::dictation_references::observed_input_epoch();
     let send_result = openless_windows::text_input::type_unicode_chunk_guarded(
         text,
         params.windows_sendinput_newline_mode,
         || {
             interrupted()?;
-            if !params.insert_at_current_cursor
-                && !crate::selection::dictation_window_focus_is_current(active_target, false)
-            {
+            if params.insert_at_current_cursor {
+                return live_dispatch_guard(
+                    crate::selection::window_target_is_current(active_target),
+                    dispatch_epoch,
+                    openless_core::dictation_references::observed_input_epoch(),
+                );
+            }
+            if !crate::selection::dictation_window_focus_is_current(active_target, false) {
                 return Err(GuardedSendInputStopReason::TargetChanged);
             }
             Ok(())
@@ -3966,6 +3975,9 @@ fn windows_whole_text_sendinput(
         || {
             interrupted()?;
             if params.insert_at_current_cursor {
+                if crate::selection::secure_input_focused() {
+                    return Err(GuardedSendInputStopReason::TargetChanged);
+                }
                 return Ok(());
             }
             match crate::selection::verify_dictation_target_ignoring_position(active_target, false)
@@ -3987,6 +3999,21 @@ fn windows_whole_text_sendinput(
         }
         GuardedSendInputStopReason::SendFailed => rejected(DictationTargetCheck::Unavailable),
     })
+}
+
+fn live_dispatch_guard(
+    same_window: bool,
+    initial: Option<u64>,
+    current: Option<u64>,
+) -> Result<(), openless_windows::text_input::GuardedSendInputStopReason> {
+    use openless_windows::text_input::GuardedSendInputStopReason;
+    if !same_window {
+        return Err(GuardedSendInputStopReason::TargetChanged);
+    }
+    if initial != current {
+        return Err(GuardedSendInputStopReason::InputPreempted);
+    }
+    Ok(())
 }
 
 fn interpret_sendinput_delivery(
@@ -4138,6 +4165,16 @@ mod tests {
         assert!(!requires_tsf(Tsf, false, true));
         assert!(!requires_tsf(SendInput, false, false));
         assert!(!requires_tsf(Paste, false, false));
+    }
+
+    #[test]
+    fn live_cursor_is_bound_only_for_the_actual_keystrokes() {
+        use openless_windows::text_input::GuardedSendInputStopReason::*;
+        assert_eq!(live_dispatch_guard(true, Some(5), Some(5)), Ok(()));
+        assert_eq!(live_dispatch_guard(true, None, None), Ok(()));
+        assert_eq!(live_dispatch_guard(false, None, None), Err(TargetChanged));
+        assert_eq!(live_dispatch_guard(true, Some(5), Some(6)), Err(InputPreempted));
+        assert_eq!(live_dispatch_guard(true, Some(5), None), Err(InputPreempted));
     }
 
     #[test]

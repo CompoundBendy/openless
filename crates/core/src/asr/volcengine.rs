@@ -654,6 +654,22 @@ impl VolcengineStreamingASR {
             .await
     }
 
+    // A transport may preserve its last preview for recovery. It is not a
+    // delivery receipt: require a real end signal and every byte before insert.
+    pub(crate) async fn await_dictation_result(&self) -> Result<RawTranscript, VolcengineASRError> {
+        let result = self.await_final_result().await?;
+        let st = self.state.lock();
+        if let Some(error) = &st.send_error {
+            return Err(error.clone());
+        }
+        if !st.all_audio_written()
+            || !(st.final_result_received || (st.session_finished_received && st.final_frame_sent))
+        {
+            return Err(VolcengineASRError::NoFinalResult);
+        }
+        Ok(result)
+    }
+
     pub async fn await_final_result_with_timeout(
         &self,
         timeout: Duration,
@@ -666,27 +682,8 @@ impl VolcengineStreamingASR {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(VolcengineASRError::NoFinalResult),
             Err(_) => {
-                let partial_fallback = {
-                    let st = self.state.lock();
-                    if st.last_partial_text.is_empty() {
-                        None
-                    } else {
-                        let duration_ms = st
-                            .start
-                            .map(|s| s.elapsed().as_millis() as u64)
-                            .unwrap_or(0);
-                        Some((st.last_partial_text.clone(), duration_ms))
-                    }
-                };
-                if let Some((text, duration_ms)) = partial_fallback {
-                    log::warn!(
-                        "[asr] final result timed out after {} ms; recovering partial transcript ({} chars)",
-                        timeout.as_millis(),
-                        text.chars().count(),
-                    );
-                    self.cancel();
-                    return Ok(RawTranscript { text, duration_ms });
-                }
+                // A partial may lag behind the last spoken sentence. Return
+                // the retryable timeout so dictation can replay the archive.
                 log::error!(
                     "[asr] final result timed out after {} ms",
                     timeout.as_millis()
@@ -960,6 +957,11 @@ impl VolcengineStreamingASR {
     fn handle_session_finished_event(&self) -> bool {
         let final_frame_sent = {
             let mut st = self.state.lock();
+            if !st.ending {
+                drop(st);
+                self.record_send_failure(VolcengineASRError::NoFinalResult);
+                return false;
+            }
             st.session_finished_received = true;
             st.final_frame_sent
         };
@@ -2019,6 +2021,62 @@ mod tests {
             assert_eq!(err.to_string(), format!("Volcengine ASR error {code}"));
             assert_eq!(err.is_retryable(), expected_retryable, "code={code}");
             assert_eq!(is_non_retryable(&err), !expected_retryable, "code={code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dictation_retries_timeout_with_a_preview_instead_of_typing_it() {
+        let asr = loopback_volcengine(String::new());
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut st = asr.state.lock();
+            st.final_tx = Some(tx);
+            st.last_partial_text = "preview".into();
+            st.final_frame_sent = true;
+        }
+        *asr.final_rx.lock() = Some(rx);
+        let result = asr.await_final_result_with_timeout(Duration::from_millis(5)).await;
+        assert!(matches!(result, Err(VolcengineASRError::FinalResultTimeout)));
+    }
+
+    #[tokio::test]
+    async fn dictation_does_not_insert_a_prefix_on_early_finish_or_disconnect() {
+        for early_finish in [true, false] {
+            let asr = loopback_volcengine(String::new());
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut st = asr.state.lock();
+                st.is_connected = true;
+                st.final_tx = Some(tx);
+                st.bytes_received = 6400;
+                st.bytes_written = 6400;
+                st.last_partial_text = "preview".into();
+            }
+            *asr.final_rx.lock() = Some(rx);
+            if early_finish {
+                assert!(!asr.handle_session_finished_event());
+            } else {
+                asr.record_send_failure(VolcengineASRError::ConnectionFailed("closed".into()));
+            }
+            assert!(asr.await_dictation_result().await.unwrap_err().is_retryable());
+        }
+    }
+
+    #[tokio::test]
+    async fn dictation_requires_complete_coverage_even_for_a_short_clip() {
+        for written in [6398, 6400] {
+            let asr = loopback_volcengine(String::new());
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut st = asr.state.lock();
+                st.is_connected = true;
+                st.final_tx = Some(tx);
+                st.bytes_received = 6400;
+                st.bytes_written = written;
+            }
+            *asr.final_rx.lock() = Some(rx);
+            assert!(!asr.handle_frame(&volc_final_response("complete")));
+            assert_eq!(asr.await_dictation_result().await.is_ok(), written == 6400);
         }
     }
 
