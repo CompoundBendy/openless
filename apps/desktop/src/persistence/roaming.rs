@@ -65,6 +65,9 @@ fn migrate(
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
+    // Windows MoveFileW fails with ERROR_ACCESS_DENIED (0x80070005) if any file
+    // handle inside old_data remains open while renaming the directory.
+    drop(_lease);
     let mut moved_config = false;
     for (source, target) in moves {
         if let Err(error) = move_directory(source, target) {

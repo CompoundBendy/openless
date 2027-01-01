@@ -143,22 +143,42 @@ impl DictationClipboard {
         cancelled: impl Fn() -> bool,
     ) -> Result<(), openless_core::BackendError> {
         use openless_core::{BackendError, BackendErrorCode};
+        let is_allowed = || !cancelled() && !crate::selection::secure_input_focused();
         let copied = self
             .owner
-            .copy(text, CopyMode::Recovery(self.original), || {
-                !cancelled() && !crate::selection::secure_input_focused()
-            })
-            .map_err(|error| BackendError::new(BackendErrorCode::Platform, error))?;
+            .copy(text, CopyMode::Recovery(self.original), || is_allowed())
+            .map_err(|error| BackendError::new(BackendErrorCode::Platform, error));
         match copied {
-            Some(_) => Ok(()),
-            None if cancelled() => Err(BackendError::new(
+            Ok(Some(_)) => Ok(()),
+            Ok(None) if cancelled() => Err(BackendError::new(
                 BackendErrorCode::Cancelled,
                 "dictation cancelled",
             )),
-            None => Err(BackendError::new(
+            Ok(None) => Err(BackendError::new(
                 BackendErrorCode::Platform,
                 "insert_clipboard_protected",
             )),
+            Err(error) if error.message == "insert_clipboard_protected" && is_allowed() => {
+                // On Windows, rich formats (QQ/images/files/HTML) are classified as NonText
+                // even when unchanged since recording started. If delivery failed and the
+                // clipboard revision did not change to a newer copy, still offer the transcript
+                // in the clipboard so the user can Ctrl+V instead of digging through history.
+                #[cfg(target_os = "windows")]
+                {
+                    if let Ok((ClipboardSnapshot::NonText, rev)) = owned_clipboard::snapshot() {
+                        if self.original == Some(rev)
+                            && matches!(
+                                self.owner.copy(text, CopyMode::Explicit, || is_allowed()),
+                                Ok(Some(_))
+                            )
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(error)
+            }
+            Err(error) => Err(error),
         }
     }
 

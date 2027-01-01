@@ -3331,9 +3331,12 @@ impl NativeTextInsertionSession {
             }
         }
         let mut delivery_params = self.frozen_params.clone();
-        if delivery_params.insert_at_current_cursor {
+        if delivery_params.insert_at_current_cursor
+            && delivery_params.windows_insertion_mode
+                == openless_core::shared_types::WindowsInsertionMode::Tsf
+        {
             delivery_params.windows_insertion_mode =
-                openless_core::shared_types::WindowsInsertionMode::Paste;
+                openless_core::shared_types::WindowsInsertionMode::SendInput;
         }
         {
             if self.composition_conflicted() {
@@ -3917,7 +3920,8 @@ fn windows_whole_text_sendinput(
             || crate::selection::selection_insertion_target_is_cancelled(active_target)
         {
             Err(GuardedSendInputStopReason::Cancelled)
-        } else if !crate::selection::is_terminal(active_target)
+        } else if !params.insert_at_current_cursor
+            && !crate::selection::is_terminal(active_target)
             && !input_epoch_matches(
                 write_epoch,
                 openless_core::dictation_references::observed_input_epoch(),
@@ -3928,12 +3932,23 @@ fn windows_whole_text_sendinput(
             Ok(())
         }
     };
-    let check = crate::selection::verify_dictation_target(
-        active_target,
-        explicitly_cancelled.load(Ordering::Acquire),
-    );
-    if !check.is_valid() {
-        return rejected(check);
+    if params.insert_at_current_cursor {
+        if explicitly_cancelled.load(Ordering::Acquire)
+            || crate::selection::selection_insertion_target_is_cancelled(active_target)
+        {
+            return rejected(DictationTargetCheck::Cancelled);
+        }
+        if active_target.is_password_target() || crate::selection::secure_input_focused() {
+            return rejected(DictationTargetCheck::Unwritable);
+        }
+    } else {
+        let check = crate::selection::verify_dictation_target(
+            active_target,
+            explicitly_cancelled.load(Ordering::Acquire),
+        );
+        if !check.is_valid() {
+            return rejected(check);
+        }
     }
 
     let send_result = openless_windows::text_input::type_unicode_chunk_guarded(
@@ -3941,13 +3956,18 @@ fn windows_whole_text_sendinput(
         params.windows_sendinput_newline_mode,
         || {
             interrupted()?;
-            if !crate::selection::dictation_window_focus_is_current(active_target, false) {
+            if !params.insert_at_current_cursor
+                && !crate::selection::dictation_window_focus_is_current(active_target, false)
+            {
                 return Err(GuardedSendInputStopReason::TargetChanged);
             }
             Ok(())
         },
         || {
             interrupted()?;
+            if params.insert_at_current_cursor {
+                return Ok(());
+            }
             match crate::selection::verify_dictation_target_ignoring_position(active_target, false)
             {
                 DictationTargetCheck::Valid => Ok(()),

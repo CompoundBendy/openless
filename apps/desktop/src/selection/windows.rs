@@ -56,6 +56,10 @@ impl SelectionInsertionTarget {
         self.password_target || self.read_only_target
     }
 
+    pub(crate) fn is_password_target(&self) -> bool {
+        self.password_target
+    }
+
     pub(crate) fn matches_frozen_control(&self, id: &[i32]) -> bool {
         self.is_native_bound() && !id.is_empty() && self.dictation_control.as_deref() == Some(id)
     }

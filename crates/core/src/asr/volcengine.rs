@@ -726,7 +726,7 @@ impl VolcengineStreamingASR {
             "enable_itn": true,
             "enable_punc": true,
             "show_utterances": true,
-            "enable_speaker_info": true,
+            "enable_speaker_info": false,
         });
         if self.enable_ddc {
             request["enable_ddc"] = Value::Bool(true);
