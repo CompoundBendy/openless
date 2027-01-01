@@ -11,6 +11,7 @@ pub(crate) use macos::{KeyboardDelivery, KeyboardDeliveryOutcome};
 pub(crate) use windows::{
     focused_edit_position, focused_input_identity, focused_input_position,
     focused_is_password_or_readonly, insert_with_delivery_check, read_selection_full,
+    check_delivery, WriteProof,
 };
 
 #[cfg(any(target_os = "macos", test))]

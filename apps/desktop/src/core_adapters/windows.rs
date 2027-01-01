@@ -3802,7 +3802,7 @@ fn resolve_delivery_target_blocking(
             explicitly_cancelled,
         );
     }
-    let check = crate::selection::verify_before_first_write(captured_target, explicitly_cancelled);
+    let check = crate::selection::resolve_first_destination(captured_target, explicitly_cancelled);
     if check.is_valid() {
         Ok(captured_target.clone())
     } else {
@@ -3883,7 +3883,8 @@ fn windows_checked_delivery(
     text: &str,
 ) -> Result<(InsertOutcome, Option<u64>), BackendError> {
     // These bounded snapshots live only for this write, independently of edit learning.
-    let (delivery, caret) = crate::host_document::insert_with_delivery_check(
+    use crate::host_document::WriteProof;
+    let (delivery, proof) = crate::host_document::check_delivery(
         target,
         text,
         || {
@@ -3905,8 +3906,15 @@ fn windows_checked_delivery(
             let verify = needs_editor_receipt(&result);
             (result, verify)
         },
+        epoch.is_some(),
     );
-    verified_delivery_outcome(delivery, caret)
+    match proof {
+        Some(WriteProof::Content) if needs_editor_receipt(&delivery) => {
+            Ok((InsertOutcome::Inserted, None))
+        }
+        Some(WriteProof::Caret(position)) => verified_delivery_outcome(delivery, Some(position)),
+        _ => verified_delivery_outcome(delivery, None),
+    }
 }
 
 fn needs_editor_receipt(delivery: &Result<InsertOutcome, BackendError>) -> bool {

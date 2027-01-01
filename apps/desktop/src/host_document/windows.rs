@@ -613,6 +613,19 @@ mod voice_edit_tests {
     }
 
     #[test]
+    fn content_receipt_requires_the_whole_insert_and_unchanged_surroundings() {
+        assert!(exact_addition("", "你好🎤", "你好🎤"));
+        assert!(exact_addition("甲乙", "甲一句话乙", "一句话"));
+        assert!(exact_addition("aaaa", "aaaaaa", "aa"));
+        assert!(!exact_addition("甲乙", "乙一句话甲", "一句话"));
+        assert!(!exact_addition("甲乙", "甲一乙", "一句话"));
+        assert!(!exact_addition("abc", "abc", "abc"));
+        assert!(!exact_addition("a", "aba", "abx"));
+        assert!(!exact_addition("🚗", "🚓车", "车"));
+        assert!(!exact_addition("", " ", " "));
+    }
+
+    #[test]
     fn unavailable_snapshot_runs_the_guarded_writer_once_without_a_receipt() {
         let mut calls = 0;
         let result = insert_with_delivery_check(
@@ -727,23 +740,73 @@ unsafe fn delivery_snapshot(element: &IUIAutomationElement) -> Result<DeliverySn
     Ok(DeliverySnapshot { prefix, selected, suffix, position })
 }
 
+// A content-only receipt may confirm a write, but must never arm Enter.
+pub(crate) enum WriteProof {
+    Caret(u64),
+    Content,
+}
+
+fn exact_addition(before: &str, after: &str, text: &str) -> bool {
+    if text.trim().is_empty() || before.len().checked_add(text.len()) != Some(after.len()) {
+        return false;
+    }
+    // Consider all possible boundaries in repeated runs, including overlapping
+    // matches. Slice bytes because common UTF-8 prefixes may end inside a scalar.
+    let prefix = before.bytes().zip(after.bytes()).take_while(|(a,b)| a == b).count();
+    let suffix = before.bytes().rev().zip(after.bytes().rev()).take_while(|(a,b)| a == b).count();
+    let start = before.len() - suffix;
+    if start > prefix {
+        return false;
+    }
+    let end = prefix + text.len();
+    let left = after.ceil_char_boundary(start);
+    let right = after.floor_char_boundary(end);
+    after.get(left..right).is_some_and(|span| span.contains(text))
+}
+
 pub(crate) fn insert_with_delivery_check<T>(
     target: &crate::selection::SelectionInsertionTarget,
     text: &str,
     still_current: impl Fn() -> bool,
     insert: impl FnOnce() -> (T, bool),
 ) -> (T, Option<u64>) {
+    let (result, proof) = check_delivery(target, text, still_current, insert, false);
+    (result, match proof {
+        Some(WriteProof::Caret(position)) => Some(position),
+        _ => None,
+    })
+}
+
+pub(crate) fn check_delivery<T>(
+    target: &crate::selection::SelectionInsertionTarget,
+    text: &str,
+    still_current: impl Fn() -> bool,
+    insert: impl FnOnce() -> (T, bool),
+    allow_content: bool,
+) -> (T, Option<WriteProof>) {
     unsafe {
-        if !still_current() || CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+        if !still_current() {
             return (insert().0, None);
         }
-        struct ComGuard;
+        // WASAPI can leave a pooled thread in STA. Balance only our own COM calls.
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+            log::warn!(target: "receipt.com", "UI Automation initialization failed");
+            return (insert().0, None);
+        }
+        struct ComGuard(bool);
         impl Drop for ComGuard {
             fn drop(&mut self) {
-                unsafe { CoUninitialize() }
+                if self.0 {
+                    unsafe { CoUninitialize() }
+                }
             }
         }
-        let _com = ComGuard;
+        let _com = ComGuard(hr.is_ok());
+        enum Before {
+            Ranges(DeliverySnapshot),
+            Field(String),
+        }
         let snapshot = (|| -> Result<_> {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
             let timeouts: IUIAutomation2 = uia.cast()?;
@@ -758,25 +821,36 @@ pub(crate) fn insert_with_delivery_check<T>(
             {
                 return Err(windows::core::Error::from_win32());
             }
-            if !target.matches_frozen_control(&runtime_id(&element)?) {
-                return Err(windows::core::Error::from_win32());
-            }
-            let before = delivery_snapshot(&element)?;
-            if Some(before.position) != target.dictation_position()
-                || !crate::selection::dictation_destination_is_current(target)
+            let id = runtime_id(&element)?;
+            let ranges = target.matches_frozen_control(&id)
+                .then(|| delivery_snapshot(&element)).and_then(Result::ok)
+                .filter(|snap| Some(snap.position) == target.dictation_position());
+            let before = if let Some(snap) = ranges {
+                Before::Ranges(snap)
+            } else if allow_content && target.receipt_field_is_current(&id)
+                && element.CurrentControlType()? == UIA_EditControlTypeId
+                && target.dictation_position().is_none_or(|(_, len)| len == 0)
             {
+                Before::Field(read_text(&element)?)
+            } else {
+                return Err(windows::core::Error::from_win32());
+            };
+            if !still_current() || !crate::selection::dictation_destination_is_current(target) {
                 return Err(windows::core::Error::from_win32());
             }
             Ok((uia, element, window, before))
         })()
         .ok();
         let (result, verify) = insert();
+        if verify && snapshot.is_none() {
+            log::warn!(target: "receipt.unavailable", "no readable original editor");
+        }
         let Some((uia, element, window, before)) = snapshot.filter(|_| verify) else {
             return (result, None);
         };
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(1) && still_current() {
-            let verified = (|| -> Result<Option<u64>> {
+            let verified = (|| -> Result<Option<WriteProof>> {
                 if GetForegroundWindow() != window
                     || element.CurrentIsPassword()?.as_bool()
                     || !allowed_process(&element)?
@@ -789,6 +863,17 @@ pub(crate) fn insert_with_delivery_check<T>(
                 if !still_current() {
                     return Ok(None);
                 }
+                let before = match &before {
+                    Before::Ranges(snapshot) => snapshot,
+                    Before::Field(original) => {
+                        let after = read_text(&element)?;
+                        return Ok((exact_addition(original, &after, text)
+                            && target.receipt_field_is_current(&runtime_id(&element)?)
+                            && still_current()
+                            && started.elapsed() < Duration::from_secs(1))
+                            .then_some(WriteProof::Content));
+                    }
+                };
                 // UIA can briefly return a torn range while updating text and
                 // selection. Re-check identity on every read-only attempt.
                 let Ok(after) = delivery_snapshot(&element) else {
@@ -798,7 +883,7 @@ pub(crate) fn insert_with_delivery_check<T>(
                     && still_current()
                     && crate::selection::post_insert_target_is_current(target, after.position.0)
                     && started.elapsed() < Duration::from_secs(1))
-                    .then_some(after.position.0))
+                    .then_some(WriteProof::Caret(after.position.0)))
             })();
             match verified {
                 Ok(Some(position)) => return (result, Some(position)),
@@ -806,6 +891,7 @@ pub(crate) fn insert_with_delivery_check<T>(
                 Ok(None) => std::thread::sleep(Duration::from_millis(50)),
             }
         }
+        log::warn!(target: "receipt.mismatch", "editor readback did not verify delivery");
         (result, None)
     }
 }

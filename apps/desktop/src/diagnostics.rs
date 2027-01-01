@@ -30,7 +30,9 @@ impl Log for Diagnostics {
                     code @ ("focus.input" | "focus.interrupted" | "focus.recovered"
                         | "focus.window" | "focus.control" | "focus.control_missing"
                         | "focus.caret" | "focus.caret_missing" | "focus.protected"
-                        | "focus.capture") => code,
+                        | "focus.capture" | "focus.returned" | "receipt.com"
+                        | "receipt.unavailable" | "receipt.mismatch" | "speech.connect"
+                        | "speech.flush" | "speech.final" | "speech.retry") => code,
                     _ => r.module_path().unwrap_or("native"),
                 },
                 r.line().unwrap_or_default()

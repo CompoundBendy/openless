@@ -1243,7 +1243,7 @@ impl Workspace {
                     }
                     Completion::Inserted(count) => status.inserted_chars = Some(count),
                     Completion::PasteSent => {
-                        status.message = Some(self.t("history.pasteSent").to_string())
+                        status.message = Some(self.t("capsule.dispatched").to_string())
                     }
                     Completion::Copied => {
                         status.message = Some(self.t("common.copied").to_string())

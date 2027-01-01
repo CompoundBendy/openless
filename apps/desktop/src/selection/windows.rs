@@ -58,6 +58,12 @@ impl SelectionInsertionTarget {
         self.password_target || self.read_only_target
     }
 
+    pub(crate) fn receipt_field_is_current(&self, id: &[i32]) -> bool {
+        !self.app_only && !self.captured_via_clipboard && !self.is_unwritable()
+            && !id.is_empty() && self.dictation_control.as_deref() == Some(id)
+            && native_input_target_is_current(self)
+    }
+
     pub(crate) fn matches_frozen_control(&self, id: &[i32]) -> bool {
         self.is_native_bound() && !id.is_empty() && self.dictation_control.as_deref() == Some(id)
     }
@@ -418,6 +424,59 @@ fn probe_before_write(
     }
     log::warn!(target: "focus.recovered", "original field verified on recheck");
     Check::Valid
+}
+
+// No input is sent during this grace period. A different editor never
+// qualifies; a return to the exact original range must pass two fresh reads.
+fn original_editor_returned(
+    live: impl Fn() -> bool,
+    mut same_editor: impl FnMut() -> bool,
+    mut pause: impl FnMut(),
+) -> bool {
+    let mut previous = false;
+    for _ in 0..6 {
+        if !live() {
+            return false;
+        }
+        pause();
+        if !live() {
+            return false;
+        }
+        let current = same_editor();
+        if previous && current {
+            return live();
+        }
+        previous = current;
+    }
+    false
+}
+
+pub(crate) fn resolve_first_destination(
+    target: &SelectionInsertionTarget,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> target_position::DictationTargetCheck {
+    use target_position::DictationTargetCheck as Check;
+    use openless_core::dictation_references::observed_input_epoch;
+    let epoch = observed_input_epoch();
+    let initial = verify_before_first_write(target, cancelled);
+    if initial != Check::TargetChanged || epoch.is_none() || !target.is_native_bound() {
+        return initial;
+    }
+    let start = std::time::Instant::now();
+    let live = || !cancelled.load(std::sync::atomic::Ordering::Acquire)
+        && !selection_insertion_target_is_cancelled(target)
+        && epoch == observed_input_epoch()
+        && start.elapsed() < Duration::from_millis(400);
+    if original_editor_returned(
+        live,
+        || native_input_target_is_current(target) && verify_dictation_target(target, false).is_valid(),
+        || std::thread::sleep(Duration::from_millis(45)),
+    ) {
+        log::warn!(target: "focus.returned", "original field and selection restored");
+        Check::Valid
+    } else {
+        initial
+    }
 }
 
 // This check is reserved for the pre-dispatch path. Composition and partial
@@ -1066,6 +1125,20 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn returning_editor_requires_stable_identity_and_no_new_input() {
+        let mut samples = [false, true, false, true, true].into_iter();
+        assert!(original_editor_returned(|| true, || samples.next().unwrap(), || {}));
+        assert!(!original_editor_returned(|| true, || false, || {}));
+        let mut flapping = false;
+        assert!(!original_editor_returned(|| true, || {
+            flapping = !flapping;
+            flapping
+        }, || {}));
+        let active = std::cell::Cell::new(true);
+        assert!(!original_editor_returned(|| active.get(), || true, || active.set(false)));
+    }
 
     #[test]
     fn prewrite_classifies_absent_and_changed_values_separately() {

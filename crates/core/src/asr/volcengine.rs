@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex as ParkingMutex;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::connect_async_with_config;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::HeaderValue;
 use tokio_tungstenite::tungstenite::{handshake::client::Request as WebSocketRequest, Message};
@@ -264,7 +264,11 @@ impl VolcengineStreamingASR {
             Some(1),
         );
 
+        let connecting = Instant::now();
         let ws = self.connect_with_retry(&connect_id).await?;
+        if connecting.elapsed() >= Duration::from_secs(1) {
+            log::warn!(target: "speech.connect", "slow speech handshake");
+        }
         let (write, read) = ws.split();
         *self.writer.lock().await = Some(write);
 
@@ -555,7 +559,9 @@ impl VolcengineStreamingASR {
                 connect_id,
                 request_id
             );
-            match tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request)).await {
+            // Do not let the small end marker wait for an ACK for the last PCM frame.
+            let connect = connect_async_with_config(request, None, true);
+            match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
                 Ok(Ok((ws, response))) => {
                     log::info!(
                         "[asr] Volcengine connected connect_id={} log_id={}",
@@ -608,6 +614,7 @@ impl VolcengineStreamingASR {
     }
 
     pub async fn send_last_frame(&self) -> Result<(), VolcengineASRError> {
+        let flushing = Instant::now();
         let (done_tx, done_rx) = oneshot::channel();
         {
             let mut st = self.state.lock();
@@ -668,6 +675,9 @@ impl VolcengineStreamingASR {
             }
         }
 
+        if flushing.elapsed() >= Duration::from_secs(1) {
+            log::warn!(target: "speech.flush", "slow audio queue drain");
+        }
         let (written_frames, written_bytes, received_bytes) = {
             let st = self.state.lock();
             (st.frames_written, st.bytes_written, st.bytes_received)
@@ -684,8 +694,12 @@ impl VolcengineStreamingASR {
     }
 
     pub async fn await_final_result(&self) -> Result<RawTranscript, VolcengineASRError> {
-        self.await_final_result_with_timeout(FINAL_RESULT_TIMEOUT)
-            .await
+        let waiting = Instant::now();
+        let result = self.await_final_result_with_timeout(FINAL_RESULT_TIMEOUT).await;
+        if waiting.elapsed() >= Duration::from_secs(1) {
+            log::warn!(target: "speech.final", "slow final result");
+        }
+        result
     }
 
     pub async fn await_final_result_with_timeout(

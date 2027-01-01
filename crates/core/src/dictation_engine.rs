@@ -2737,6 +2737,9 @@ async fn retry_transcription_segment(
                 last_label,
             ));
         }
+        if provider_type == "volcengine" && matches!(plan, ReplayPlan::Retry) {
+            log::warn!(target: "speech.retry", "replaying incomplete cloud dictation");
+        }
         let needs_backoff = matches!(plan, ReplayPlan::Retry)
             || (matches!(plan, ReplayPlan::ChunkedInitial) && attempt > 1);
         if needs_backoff {
